@@ -184,3 +184,5 @@ hf_models/*
 .vscode/*
 whisper_*_utils/*
 *.sh
+# Downloaded / private audio-degradation assets (see scripts/download_mit_irs.py)
+assets/

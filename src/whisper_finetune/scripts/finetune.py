@@ -530,14 +530,14 @@ def main(config):
         print(f"\nDataset sizes: {dataset_sizes}")
         print(f"Warmup will use dataset index {warmup_dataset_idx}: {ds_config['train_datasets'][warmup_dataset_idx]}")
     else:
-        train_dataset = process_dataset(
+        train_dataset, dataset_sizes = process_dataset(
             ds_config["train_datasets"],
             ds_config["select_n_per_t_ds"],
             ds_config["train_split_name"],
             ds_config["groupby_col"],
             select_language_tag=ds_config.get("select_language_tag"),
+            return_sizes=True,
         )
-        dataset_sizes = None
 
     val_datasets_dict = {}
     if rt.IS_MAIN:
@@ -638,6 +638,9 @@ def main(config):
     rt.print_once(f"Train DataLoader drop_last: {train_drop_last}")
 
     # Get dataloaders
+    audio_augment_config = config["augmentation"]["audio_augment"]
+    final_recipe_config = audio_augment_config.get("final_recipe", {})
+    final_recipe_params = final_recipe_config if final_recipe_config.get("apply", False) else None
     train_loader = get_dataloader(
         hu_dataset=train_dataset,
         tokenizer=tokenizer,
@@ -654,11 +657,15 @@ def main(config):
         spec_augment_params=config["augmentation"]["spec_augment"],
         extremes_spec_augment=config["augmentation"]["extremes_spec_augment"]["apply"],
         extremes_spec_augment_params=config["augmentation"]["extremes_spec_augment"],
-        apply_baseline_aug=config["augmentation"]["audio_augment"]["apply_baseline_aug"],
-        apply_office_aug=config["augmentation"]["audio_augment"]["apply_office_aug"],
-        apply_advanced_aug=config["augmentation"]["audio_augment"].get("apply_advanced_aug", False),
-        time_stretch_min_rate=config["augmentation"]["audio_augment"].get("time_stretch", {}).get("min_rate", 0.8),
-        time_stretch_max_rate=config["augmentation"]["audio_augment"].get("time_stretch", {}).get("max_rate", 1.25),
+        apply_baseline_aug=audio_augment_config["apply_baseline_aug"],
+        apply_office_aug=audio_augment_config["apply_office_aug"],
+        apply_advanced_aug=audio_augment_config.get("apply_advanced_aug", False),
+        final_recipe_degradation_params=final_recipe_params,
+        audio_augment_skip_for=audio_augment_config.get("skip_for"),
+        dataset_names=ds_config["train_datasets"],
+        dataset_sizes=dataset_sizes,
+        time_stretch_min_rate=audio_augment_config.get("time_stretch", {}).get("min_rate", 0.8),
+        time_stretch_max_rate=audio_augment_config.get("time_stretch", {}).get("max_rate", 1.25),
         bpe_dropout=config["augmentation"]["bpe_dropout"],
         drop_last=train_drop_last,
     )

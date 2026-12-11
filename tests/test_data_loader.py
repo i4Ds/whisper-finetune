@@ -421,6 +421,51 @@ class TestFixtureAudioIntegration:
         assert any(token >= dataset.tokenizer.timestamp_begin for token in decoder_output.tolist())
 
 
+class TestAudioAugmentDatasetSkipping:
+    def test_dataset_source_is_resolved_from_concatenation_boundaries(self):
+        dataset = AudioDataset.__new__(AudioDataset)
+        dataset.dataset_source_boundaries = dataset._build_dataset_source_boundaries(
+            ["i4ds/srf_podcast_v2", "/data/studio_corpus/train/hf"],
+            [3, 2],
+        )
+
+        assert dataset._dataset_name_for_index(2) == "i4ds/srf_podcast_v2"
+        assert dataset._dataset_name_for_index(3) == "/data/studio_corpus/train/hf"
+        assert dataset._dataset_name_for_index(5) is None
+
+    def test_skip_for_is_case_insensitive_substring_match(self):
+        dataset = AudioDataset.__new__(AudioDataset)
+        dataset.audio_augment_skip_for = dataset._normalize_skip_for("studio_corpus")
+
+        assert dataset._skip_audio_augmentation("/data/Studio_Corpus/train/hf")
+        assert not dataset._skip_audio_augmentation("i4ds/srf_podcast_v2")
+
+    def test_skip_for_rejects_invalid_entries(self):
+        with pytest.raises(ValueError, match="non-empty strings"):
+            AudioDataset._normalize_skip_for(["studio_corpus", ""])
+
+    def test_waveform_augmentation_is_skipped_only_for_matching_dataset(self, monkeypatch):
+        calls = []
+        dataset = AudioDataset.__new__(AudioDataset)
+        dataset.aud_augment = lambda audio, sample_rate: calls.append(sample_rate) or audio
+        dataset.audio_augment_skip_for = ("studio_corpus",)
+        dataset.n_mels = 80
+        dataset.device = None
+        dataset.num_frames_per_second = data_loader_module.N_FRAMES / data_loader_module.CHUNK_LENGTH
+        dataset.spec_augment = False
+        dataset.extreme_freq_masking = None
+        base_mel = torch.zeros(80, data_loader_module.N_FRAMES)
+        monkeypatch.setattr(data_loader_module, "log_mel_spectrogram", lambda *args, **kwargs: base_mel)
+
+        dataset._calculate_mel(
+            torch.zeros(16000), None, False, dataset_name="/data/studio_corpus/train/hf"
+        )
+        assert calls == []
+
+        dataset._calculate_mel(torch.zeros(16000), None, False, dataset_name="i4ds/srf_podcast_v2")
+        assert calls == [16000]
+
+
 class AdditiveTransform:
     def __init__(self, value, calls):
         self.value = value

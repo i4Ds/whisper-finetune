@@ -12,6 +12,7 @@ This repository contains code for fine-tuning Whisper speech-to-text models. It 
 - Timestamp training
 - Prompt training
 - Stochastic depth, SpecAugment, gradient checkpointing, and mixed precision
+- Waveform augmentation, including on-the-fly degradation with measured room impulse responses
 - W&B logging and local checkpointing
 
 ## Installation
@@ -32,6 +33,12 @@ This repository contains code for fine-tuning Whisper speech-to-text models. It 
    Or using UV (very strongly recommended):
    ```bash
    uv pip install -e .
+   ```
+
+4. (Optional) Download the room impulse responses used by the audio degradation
+   augmentation (see [Audio degradation](#audio-degradation)):
+   ```bash
+   python scripts/download_mit_irs.py
    ```
 
 ## Data
@@ -91,6 +98,95 @@ If the transcript ends with only one timestamp token, such as:
 
 this special cut is not applied. With `no_timestamps=True`, the timestamp is still removed from the labels, but the audio follows the normal 30 second padding/trimming path.
 
+## Augmentation
+
+All augmentation is configured under `augmentation:` in the training config and applies to the
+training set only. Validation data is never augmented.
+
+| Config key | What it does |
+| --- | --- |
+| `spec_augment` | Time/frequency masking and time warping on the log-mel spectrogram |
+| `deep_spec_augment` | SpecAugment-style masking inside the encoder layers |
+| `extremes_spec_augment` | Masks the lowest/highest mel bins |
+| `bpe_dropout` | BPE dropout on the target tokens |
+| `audio_augment.apply_baseline_aug` | Time stretch (`audio_augment.time_stretch.min_rate` / `max_rate`) |
+| `audio_augment.apply_office_aug` | Simulated office room, MP3 compression and bit crushing |
+| `audio_augment.apply_advanced_aug` | Background noise, filters, gain and pitch changes |
+| `audio_augment.final_recipe` | Degradation with measured room impulse responses, see below |
+| `audio_augment.skip_for` | List of dataset names for which waveform augmentation is skipped |
+
+`configs/example_config.yaml` documents every key.
+
+### Audio degradation
+
+Clean corpora (studio recordings, podcasts, read speech) sound very different from real-world
+recordings. The degradation recipe in `src/whisper_finetune/model/degradation.py` makes clean
+training audio sound like it was captured in an ordinary room, on the fly and with fresh randomness
+for every sample. Each stage is gated by its own probability and runs in this order:
+
+1. **Reverb** with a randomly chosen *measured* room impulse response (IR).
+2. **Room tone** (optional): background noise from your own recordings, mixed in at 5-15 dB SNR.
+3. **Far speaker**: random 3-8 s turns are attenuated by 12 dB, like a speaker away from the microphone.
+4. **Clipping** distortion.
+
+A `clean` fraction of the samples skips all stages, so the model still sees unaltered audio.
+
+**1. Download the impulse responses.** The recipe uses the
+[MIT Acoustical Reverberation Scene Statistics Survey](https://mcdermottlab.mit.edu/Reverb/IR_Survey.html)
+(Traer & McDermott, 2016), 270 IRs measured in everyday spaces. The script downloads the survey,
+resamples it to 16 kHz, estimates each room's reverberation time (T60) and keeps the mid-sized rooms
+(T60 between 0.45 and 0.9 s, 52 IRs):
+
+```bash
+python scripts/download_mit_irs.py                      # -> assets/audio_degradation/irs_mid
+python scripts/download_mit_irs.py --out my_irs --t60-min 0.3 --t60-max 1.2
+```
+
+Any other directory of 16 kHz `.wav` impulse responses works as well. Please cite the survey if
+you publish results trained with it. `assets/` is git-ignored.
+
+**2. Enable it in the training config:**
+
+```yaml
+augmentation:
+  audio_augment:
+    apply_office_aug: False
+    apply_baseline_aug: False
+    apply_advanced_aug: False
+    skip_for: []                    # e.g. [my_noisy_corpus]: dataset names to leave untouched
+
+    final_recipe:
+      apply: True
+      ir_dir: assets/audio_degradation/irs_mid
+      room_tone_dir: null           # optional: directory of .wav background recordings
+      min_snr_db: 5.0               # room-tone SNR range
+      max_snr_db: 15.0
+      far_speaker_drop_db: 12.0     # attenuation of "far" turns
+      far_turn_fraction: 0.4        # share of turns that are "far"
+      min_turn_seconds: 3.0
+      max_turn_seconds: 8.0
+      gates:                        # probability of each stage
+        clean: 0.25                 # skip every stage
+        reverb: 0.8
+        room_tone: 0.8
+        far_speaker: 0.3
+        clipping: 0.25
+```
+
+All keys except `apply` are optional and default to the values above. Without `room_tone_dir`, the
+room-tone stage is disabled and a message is printed at start-up. Room tone works best when it is
+recorded in the setting you want to transcribe; nothing of that kind ships with this repository.
+For compatibility, `assets_dir: <dir>` is also accepted. It reads IRs from `<dir>/irs_mid` and,
+if present, room tone from `<dir>/roomtone`.
+
+The recipe can be combined with the other `audio_augment` options. They run in the order baseline,
+office, advanced, degradation.
+
+**Skipping datasets.** When several training datasets are mixed, `skip_for` turns off all waveform
+augmentation for datasets that already contain real-world audio. An entry matches when it is a
+case-insensitive substring of the dataset name in `train_datasets`, so `skip_for: [call_center]`
+skips `/data/call_center_v2/train/hf`. Spectrogram augmentation (SpecAugment) still applies.
+
 ## Usage
 
 1. Create a configuration file (see `configs/example_config.yaml` for a fully documented example)
@@ -136,13 +232,19 @@ pytest
 See [`tests/README.md`](tests/README.md) for more details.
 
 ## Deployment
-We suggest using [faster-whisper](https://github.com/SYSTRAN/faster-whisper). To convert your fine-tuned model, use `src/whisper_finetune/scripts/convert_c2t.py`.
+We suggest using [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Useful scripts in `src/whisper_finetune/scripts/`:
+
+- `convert_openai_to_hf.py`: convert a Whisper checkpoint in OpenAI format to the Hugging Face Transformers format.
+- `upload_model_to_hub.py`: upload a checkpoint (local `.pt` or from a W&B run) to the Hugging Face Hub, optionally together with its faster-whisper (CTranslate2) version.
+- `wandb_to_ct2_upload.py`: batch version that downloads checkpoints from W&B runs, converts them to CTranslate2 and uploads them.
 
 Further quality improvements may be possible by serving requests with [whisperx](https://github.com/m-bain/whisperX).
 
 ## Configuration
 
-Modify the YAML files in the `configs/` directory to customize your fine-tuning process. Refer to the existing configuration files for examples of available options.
+Training is configured with YAML files. `configs/example_config.yaml` is a fully documented example;
+the other files in `configs/` are the setups we use. See [Augmentation](#augmentation) for the
+augmentation options.
 
 ## Thank you
 

@@ -24,6 +24,7 @@ from whisper_finetune.model.augment import (
     get_audio_augments_baseline,
     get_audio_augments_office,
 )
+from whisper_finetune.model.degradation import get_final_recipe_degradation
 
 
 @dataclass
@@ -60,6 +61,10 @@ class AudioDataset(Dataset):
         time_stretch_min_rate: float = 0.8,
         time_stretch_max_rate: float = 1.25,
         bpe_dropout: float = 0.0,
+        final_recipe_degradation_params: Optional[dict] = None,
+        audio_augment_skip_for: Optional[List[str]] = None,
+        dataset_names: Optional[List[str]] = None,
+        dataset_sizes: Optional[List[int]] = None,
     ) -> None:
         """
         Initializes the class with the given parameters.
@@ -116,6 +121,8 @@ class AudioDataset(Dataset):
         self.apply_baseline_aug = apply_baseline_aug
         self.apply_office_aug = apply_office_aug
         self.apply_advanced_aug = apply_advanced_aug
+        self.audio_augment_skip_for = self._normalize_skip_for(audio_augment_skip_for)
+        self.dataset_source_boundaries = self._build_dataset_source_boundaries(dataset_names, dataset_sizes)
         self.time_stretch_min_rate = time_stretch_min_rate
         self.time_stretch_max_rate = time_stretch_max_rate
         self.bpe_dropout = bpe_dropout
@@ -141,7 +148,7 @@ class AudioDataset(Dataset):
             )
         else:
             self.extreme_freq_masking = None
-        if self.apply_office_aug or self.apply_baseline_aug or self.apply_advanced_aug:
+        if self.apply_office_aug or self.apply_baseline_aug or self.apply_advanced_aug or final_recipe_degradation_params:
             aud_aug = []
             if self.apply_baseline_aug:
                 aud_aug.append(get_audio_augments_baseline(
@@ -152,6 +159,8 @@ class AudioDataset(Dataset):
                 aud_aug.append(get_audio_augments_office())
             if self.apply_advanced_aug:
                 aud_aug.append(get_audio_augments_advanced())
+            if final_recipe_degradation_params:
+                aud_aug.append(get_final_recipe_degradation(final_recipe_degradation_params))
             self.aud_augment = Compose(aud_aug)
         else:
             self.aud_augment = None
@@ -169,6 +178,42 @@ class AudioDataset(Dataset):
         # and skipped when accessed.
         self.invalid_indices = set()
         self._logged_invalid_count = 0
+
+    @staticmethod
+    def _normalize_skip_for(skip_for: Optional[List[str]]) -> tuple[str, ...]:
+        if skip_for is None:
+            return ()
+        if isinstance(skip_for, str):
+            skip_for = [skip_for]
+        if not all(isinstance(value, str) and value for value in skip_for):
+            raise ValueError("audio_augment.skip_for entries must be non-empty strings")
+        return tuple(value.lower() for value in skip_for)
+
+    @staticmethod
+    def _build_dataset_source_boundaries(dataset_names, dataset_sizes):
+        if dataset_names is None and dataset_sizes is None:
+            return ()
+        if dataset_names is None or dataset_sizes is None or len(dataset_names) != len(dataset_sizes):
+            raise ValueError("dataset_names and dataset_sizes must be provided with matching lengths")
+        boundaries = []
+        start = 0
+        for name, size in zip(dataset_names, dataset_sizes):
+            end = start + size
+            boundaries.append((start, end, str(name)))
+            start = end
+        return tuple(boundaries)
+
+    def _dataset_name_for_index(self, index: int) -> Optional[str]:
+        for start, end, name in self.dataset_source_boundaries:
+            if start <= index < end:
+                return name
+        return None
+
+    def _skip_audio_augmentation(self, dataset_name: Optional[str]) -> bool:
+        if not self.audio_augment_skip_for or dataset_name is None:
+            return False
+        dataset_name = dataset_name.lower()
+        return any(value in dataset_name for value in self.audio_augment_skip_for)
 
     def __len__(self) -> int:
         return len(self.hu_dataset)
@@ -286,9 +331,13 @@ class AudioDataset(Dataset):
         return text_tokens, next_partial_segment_start
 
     def _calculate_mel(
-        self, audio_array: ndarray, next_partial_segment_start: Optional[float], no_timestamps: bool
+        self,
+        audio_array: ndarray,
+        next_partial_segment_start: Optional[float],
+        no_timestamps: bool,
+        dataset_name: Optional[str] = None,
     ) -> torch.Tensor:
-        if self.aud_augment is not None:
+        if self.aud_augment is not None and not self._skip_audio_augmentation(dataset_name):
             audio_array = self.aud_augment(audio_array, sample_rate=16000)
         mel = log_mel_spectrogram(audio_array, n_mels=self.n_mels, device=self.device)
         if no_timestamps and next_partial_segment_start is not None:
@@ -360,7 +409,12 @@ class AudioDataset(Dataset):
         # https://github.com/openai/whisper/discussions/838#discussioncomment-5233715
         audio_arr = np.pad(audio_arr, (0, N_SAMPLES - audio_arr.shape[0]), "constant")
 
-        mel = self._calculate_mel(audio_arr, next_partial_segment_start, no_timestamps)
+        mel = self._calculate_mel(
+            audio_arr,
+            next_partial_segment_start,
+            no_timestamps,
+            dataset_name=self._dataset_name_for_index(index),
+        )
         if index == 0:
             print(f"Mel shape: {mel.shape}")
             print(
@@ -505,6 +559,10 @@ def get_dataloader(
     time_stretch_max_rate: float = 1.25,
     bpe_dropout: float = 0.0,
     drop_last: bool = False,
+    final_recipe_degradation_params: Optional[dict] = None,
+    audio_augment_skip_for: Optional[List[str]] = None,
+    dataset_names: Optional[List[str]] = None,
+    dataset_sizes: Optional[List[int]] = None,
 ) -> DataLoader:
     print(f"Found {len(hu_dataset)} records in the dataset.")
     dataset = AudioDataset(
@@ -523,6 +581,10 @@ def get_dataloader(
         apply_baseline_aug=apply_baseline_aug,
         apply_office_aug=apply_office_aug,
         apply_advanced_aug=apply_advanced_aug,
+        final_recipe_degradation_params=final_recipe_degradation_params,
+        audio_augment_skip_for=audio_augment_skip_for,
+        dataset_names=dataset_names,
+        dataset_sizes=dataset_sizes,
         time_stretch_min_rate=time_stretch_min_rate,
         time_stretch_max_rate=time_stretch_max_rate,
         bpe_dropout=bpe_dropout,
