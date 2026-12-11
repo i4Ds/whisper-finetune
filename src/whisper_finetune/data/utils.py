@@ -6,7 +6,7 @@ import warnings
 import numpy as np
 import torch
 import torch.nn.functional as F
-from datasets import Features, Value, concatenate_datasets, load_dataset, load_from_disk
+from datasets import Audio, Features, Value, concatenate_datasets, load_dataset, load_from_disk
 from whisper.audio import HOP_LENGTH, N_FFT, N_SAMPLES
 from whisper.tokenizer import LANGUAGES, TO_LANGUAGE_CODE
 
@@ -295,13 +295,13 @@ def process_dataset(
         print(f"Processing dataset: {dataset_name}")
         print(f"Original dataset size: {len(dataset)}")
 
-        # Rename 'sentence' to 'text'
-        if "sentence" in dataset.column_names:
-            dataset = dataset.rename_column("sentence", "text")
-
-        # Rename 'sentence_de' to 'text'
-        if "sentence_de" in dataset.column_names:
-            dataset = dataset.rename_column("sentence_de", "text")
+        # Normalize common transcript column names without overwriting a dataset's
+        # explicit training target.
+        if "text" not in dataset.column_names:
+            if "sentence" in dataset.column_names:
+                dataset = dataset.rename_column("sentence", "text")
+            elif "sentence_de" in dataset.column_names:
+                dataset = dataset.rename_column("sentence_de", "text")
 
         # Ensure 'language' column exists
         if "language" not in dataset.column_names:
@@ -349,6 +349,14 @@ def process_dataset(
             dataset = dataset
 
         dataset = _cast_large_string_columns(dataset)
+
+        audio_feature = dataset.features.get("audio")
+        if isinstance(audio_feature, Audio) and audio_feature.sampling_rate != 16000:
+            print(
+                f"Casting audio from sampling_rate={audio_feature.sampling_rate} "
+                "to Whisper's required 16000 Hz."
+            )
+            dataset = dataset.cast_column("audio", Audio(sampling_rate=16000))
 
         processed_datasets.append(dataset)
         dataset_sizes.append(len(dataset))

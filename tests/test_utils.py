@@ -3,7 +3,7 @@ Tests for data utilities and normalization functions.
 """
 
 import pytest
-from datasets import Dataset, Features, Value
+from datasets import Audio, Dataset, Features, Value
 
 from whisper_finetune.eval.utils import VOCAB_SPECS, normalize_text
 
@@ -164,6 +164,51 @@ class TestLoadHFDataset:
 
 class TestProcessDataset:
     """Test dataset processing helpers."""
+
+    def test_process_dataset_preserves_text_when_sentence_de_also_exists(self, monkeypatch):
+        """A ready-to-train text column takes precedence over source transcript columns."""
+        from whisper_finetune.data import utils as data_utils
+
+        dataset = Dataset.from_dict(
+            {
+                "text": ["training target"],
+                "sentence_de": ["source transcript"],
+                "language": ["de"],
+                "prompt": [""],
+            }
+        )
+        monkeypatch.setattr(
+            data_utils,
+            "load_hf_dataset",
+            lambda _dataset_name: {"train": dataset},
+        )
+
+        processed = data_utils.process_dataset(["synthetic"], [None], "train", [None])
+
+        assert processed[0]["text"] == "training target"
+        assert processed[0]["sentence_de"] == "source transcript"
+
+    def test_process_dataset_normalizes_audio_to_16khz(self, monkeypatch):
+        """Audio is resampled to Whisper's expected rate before concatenation."""
+        from whisper_finetune.data import utils as data_utils
+
+        dataset = Dataset.from_dict(
+            {
+                "audio": ["synthetic-24khz.wav"],
+                "text": ["training target"],
+                "language": ["de"],
+                "prompt": [""],
+            }
+        ).cast_column("audio", Audio(sampling_rate=24000))
+        monkeypatch.setattr(
+            data_utils,
+            "load_hf_dataset",
+            lambda _dataset_name: {"train": dataset},
+        )
+
+        processed = data_utils.process_dataset(["synthetic"], [None], "train", [None])
+
+        assert processed.features["audio"].sampling_rate == 16000
 
     def test_normalize_language_value_rejects_invalid_values(self):
         """Invalid language values should fail instead of defaulting to German."""
